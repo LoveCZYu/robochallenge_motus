@@ -6,6 +6,8 @@ import sys
 import json
 import torch
 import logging
+import os
+import time
 import torch.nn as nn
 from pathlib import Path
 from dataclasses import dataclass
@@ -488,48 +490,74 @@ class Motus(nn.Module):
 
         # Set unified data type for the model
         self.dtype = torch.bfloat16
+        if torch.cuda.is_available():
+            local_rank = int(os.environ.get("LOCAL_RANK", torch.cuda.current_device()))
+            self.device = torch.device(f"cuda:{local_rank}")
+            torch.cuda.set_device(self.device)
+        else:
+            self.device = torch.device("cpu")
+        logger.info("Motus init using device=%s dtype=%s", self.device, self.dtype)
 
         # Initialize video/VLM backbones
         load_backbones = True if config.load_pretrained_backbones is None else bool(config.load_pretrained_backbones)
+        logger.info("Motus load_pretrained_backbones=%s", load_backbones)
 
         # Initialize video model (WAN)
-        logger.info("Initializing WAN video model...")
+        wan_start = time.time()
+        logger.info(
+            "Initializing WAN video model: checkpoint=%s config=%s vae=%s",
+            config.wan_checkpoint_path,
+            config.wan_config_path,
+            config.vae_path,
+        )
         if load_backbones:
             self.video_model = WanVideoModel.from_pretrained(
                 checkpoint_path=config.wan_checkpoint_path,
                 vae_path=config.vae_path,
                 config_path=config.wan_config_path,
+                device=str(self.device),
                 precision=config.video_precision
             )
         else:
             self.video_model = WanVideoModel.from_config(
                 config_path=config.wan_config_path,
                 vae_path=config.vae_path,
-                device="cuda",
+                device=str(self.device),
                 precision=config.video_precision
             )
+        logger.info("WAN video model initialized in %.1fs", time.time() - wan_start)
 
         # Initialize VLM (frozen)
-        logger.info("Initializing VLM (frozen)...")
+        vlm_start = time.time()
+        logger.info("Initializing VLM (frozen): checkpoint=%s", config.vlm_checkpoint_path)
         if load_backbones:
             self.vlm_model = Qwen3VLForConditionalGeneration.from_pretrained(
                 config.vlm_checkpoint_path,
                 dtype=self.dtype,
-                device_map="cuda",
+                device_map={"": str(self.device)},
                 trust_remote_code=True
             )
-            logger.info("Load pretrained VLM...")
+            logger.info("Loaded pretrained VLM in %.1fs", time.time() - vlm_start)
         else:
+            cfg_start = time.time()
+            logger.info("Loading VLM config only from %s", config.vlm_checkpoint_path)
             vlm_cfg = AutoConfig.from_pretrained(config.vlm_checkpoint_path, trust_remote_code=True)
-            self.vlm_model = Qwen3VLForConditionalGeneration._from_config(vlm_cfg, torch_dtype=self.dtype)
+            logger.info("Loaded VLM config in %.1fs; constructing VLM module from config...", time.time() - cfg_start)
+            construct_start = time.time()
+            self.vlm_model = Qwen3VLForConditionalGeneration._from_config(vlm_cfg, dtype=self.dtype)
+            logger.info("Constructed VLM module from config in %.1fs; moving to %s...", time.time() - construct_start, self.device)
             # Move to CUDA and dtype explicitly
-            self.vlm_model.to(device="cuda", dtype=self.dtype)
-            logger.info("Initializing VLM from config...")
+            move_start = time.time()
+            self.vlm_model.to(device=self.device, dtype=self.dtype)
+            logger.info("Moved VLM module to %s in %.1fs", self.device, time.time() - move_start)
+            logger.info("Initialized VLM from config in %.1fs", time.time() - vlm_start)
 
         # Freeze VLM parameters
+        freeze_start = time.time()
+        logger.info("Freezing VLM parameters...")
         for param in self.vlm_model.parameters():
             param.requires_grad = False
-        logger.info("VLM parameters frozen")
+        logger.info("VLM parameters frozen in %.1fs", time.time() - freeze_start)
 
         # Keep VLM complete (do not truncate)
         logger.info(f"VLM kept complete with {len(self.vlm_model.model.language_model.layers)} layers")
@@ -766,6 +794,7 @@ class Motus(nn.Module):
         video_frames: torch.Tensor,       # [B, num_frames, C, H, W] - target frames
         state: torch.Tensor = None,       # [B, state_dim] - robot state
         actions: torch.Tensor = None,     # [B, chunk_size, action_dim] - actions
+        action_mask: torch.Tensor = None, # [B, chunk_size, action_dim] - valid action dims
         language_embeddings: Optional[List[torch.Tensor]] = None,  # Pre-encoded T5 embeddings for WAN
         vlm_inputs: Optional[List] = None,  # Complete VLM inputs from dataset
         return_dict: bool = True
@@ -816,13 +845,29 @@ class Motus(nn.Module):
         # Latent to Tokens
         video_tokens = self.video_module.prepare_input(noisy_video_latent.to(self.dtype))
 
-        # 2. Action pipeline 
+        action_valid_mask = None
+        if action_mask is not None:
+            action_valid_mask = action_mask.to(device=actions.device, dtype=actions.dtype)
+            while action_valid_mask.ndim < actions.ndim:
+                action_valid_mask = action_valid_mask.unsqueeze(-1)
+            if action_valid_mask.shape != actions.shape:
+                if all(m == p or m == 1 for m, p in zip(action_valid_mask.shape, actions.shape)):
+                    action_valid_mask = action_valid_mask.expand_as(actions)
+                else:
+                    raise ValueError(
+                        f"action_mask shape {tuple(action_valid_mask.shape)} does not match actions shape {tuple(actions.shape)}"
+                    )
+            actions = actions * action_valid_mask
+
+        # 2. Action pipeline
         timestep_id_action = torch.randint(0, self.fm_train_scheduler_action.num_train_timesteps, (B,))
         # Discrete timesteps for time embedding (0..num_train_timesteps)
         action_t_embed = self.fm_train_scheduler_action.timesteps[timestep_id_action].to(dtype=self.dtype, device=self.device)  # [B]
         # Sigma for action noise mixture
         sigma_action = self.fm_train_scheduler_action.sigmas[timestep_id_action].to(dtype=self.dtype, device=self.device).view(B, 1, 1)
         action_noise = torch.randn_like(actions, dtype=self.dtype)
+        if action_valid_mask is not None:
+            action_noise = action_noise * action_valid_mask.to(dtype=action_noise.dtype)
         noisy_actions = actions * (1 - sigma_action) + action_noise * sigma_action
         action_target = action_noise - actions
 
@@ -887,7 +932,21 @@ class Motus(nn.Module):
             video_loss = torch.nn.functional.mse_loss(video_pred_masked, video_target, reduction='mean')
         
             # Action loss
-            action_loss = torch.nn.functional.mse_loss(action_pred, action_target, reduction='mean')
+            if action_valid_mask is None:
+                action_loss = torch.nn.functional.mse_loss(action_pred, action_target, reduction='mean')
+                action_mask_valid_ratio = 1.0
+            else:
+                mask = action_valid_mask.to(device=action_pred.device, dtype=torch.float32)
+                if mask.shape != action_pred.shape:
+                    if all(m == p or m == 1 for m, p in zip(mask.shape, action_pred.shape)):
+                        mask = mask.expand_as(action_pred)
+                    else:
+                        raise ValueError(
+                            f"action_mask shape {tuple(mask.shape)} does not match action_pred shape {tuple(action_pred.shape)}"
+                        )
+                action_sq_loss = torch.square(action_pred.float() - action_target.float())
+                action_loss = (action_sq_loss * mask).sum() / mask.sum().clamp_min(1.0)
+                action_mask_valid_ratio = mask.float().mean().item()
 
         total_loss = (
             self.config.video_loss_weight * video_loss +
@@ -899,6 +958,7 @@ class Motus(nn.Module):
                 'total_loss': total_loss,
                 'video_loss': video_loss,
                 'action_loss': action_loss,
+                'action_mask_valid_ratio': action_mask_valid_ratio,
                 'video_timestep_mean': sigma.float().mean().item(),
                 'action_timestep_mean': sigma_action.float().mean().item(),
             }
@@ -913,7 +973,7 @@ class Motus(nn.Module):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         Joint inference for video and action prediction.
-        
+        `
         Args:
             first_frame: Initial frame [B, C, H, W]
             texts: Text instructions for VLM

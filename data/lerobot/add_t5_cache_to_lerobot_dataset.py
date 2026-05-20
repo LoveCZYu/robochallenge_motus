@@ -33,6 +33,7 @@ python /share/home/lht/Motus/data/lerobot/add_t5_cache_to_lerobot_dataset.py \
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import sys
@@ -60,6 +61,35 @@ def _write_jsonlines_atomic(path: Path, rows: List[Dict[str, Any]]) -> None:
         for obj in rows:
             f.write(json.dumps(obj, ensure_ascii=False) + "\n")
     tmp.replace(path)
+
+
+def _save_torch_to_path(obj: Any, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    buffer = io.BytesIO()
+    torch.save(obj, buffer)
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "wb") as f:
+        f.write(buffer.getvalue())
+    tmp.replace(path)
+
+
+def _load_torch_from_path(path: Path) -> Any:
+    with open(path, "rb") as f:
+        return torch.load(io.BytesIO(f.read()), map_location="cpu")
+
+
+def _is_valid_embedding_file(path: Path, validate_contents: bool = False) -> bool:
+    try:
+        if path.stat().st_size < 4096:
+            return False
+        if not validate_contents:
+            return True
+        emb = _load_torch_from_path(path)
+        if not isinstance(emb, torch.Tensor):
+            emb = torch.tensor(emb)
+        return emb.ndim in (2, 3)
+    except Exception:
+        return False
 
 
 def _resolve_dataset_root(repo_id: str, root: Optional[str]) -> Path:
@@ -154,6 +184,11 @@ def main():
     parser.add_argument("--text_len", type=int, default=512, help="T5 text_len (default: 512)")
     parser.add_argument("--t5_folder_name", type=str, default="t5_embedding", help="Cache folder name under dataset root")
     parser.add_argument("--overwrite", action="store_true", help="Overwrite existing .pt files and meta pointers")
+    parser.add_argument(
+        "--validate_existing",
+        action="store_true",
+        help="Fully torch.load existing cache files before skipping them. Default only catches tiny/truncated files.",
+    )
     parser.add_argument("--max_episodes", type=int, default=0, help="Process at most N episodes (0 = all)")
     parser.add_argument(
         "--strip_parquet_metadata",
@@ -189,17 +224,24 @@ def main():
         abs_pt = dataset_root / rel
 
         has_ptr = ("t5_embedding_path" in ep) and isinstance(ep.get("t5_embedding_path"), str)
-        ptr_ok = has_ptr and (Path(dataset_root) / str(ep["t5_embedding_path"])).exists()
+        ptr_path = (Path(dataset_root) / str(ep["t5_embedding_path"])) if has_ptr else None
+        ptr_ok = ptr_path is not None and ptr_path.exists() and _is_valid_embedding_file(ptr_path, bool(args.validate_existing))
+        abs_ok = abs_pt.exists() and _is_valid_embedding_file(abs_pt, bool(args.validate_existing))
 
         if not args.overwrite:
-            if ptr_ok or abs_pt.exists():
+            if ptr_ok or abs_ok:
                 # Ensure pointer exists if file exists
-                if not has_ptr and abs_pt.exists():
+                if not ptr_ok and abs_ok:
                     ep["t5_embedding_path"] = rel
                     updated += 1
                 else:
                     skipped += 1
                 continue
+
+            if ptr_path is not None and ptr_path.exists() and not ptr_ok:
+                print(f"Repairing corrupt T5 cache: {ptr_path}")
+            elif abs_pt.exists() and not abs_ok:
+                print(f"Repairing corrupt T5 cache: {abs_pt}")
 
         instr = _episode_instruction_from_meta(ep)
         if encoder is None:
@@ -207,7 +249,7 @@ def main():
             encoder = _init_wan_t5_encoder(wan_path=wan_path, device=device, text_len=int(args.text_len))
 
         emb = _encode_t5(encoder, instr, device=device)
-        torch.save(emb, abs_pt)
+        _save_torch_to_path(emb, abs_pt)
         ep["t5_embedding_path"] = rel
         updated += 1
 
@@ -245,5 +287,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-

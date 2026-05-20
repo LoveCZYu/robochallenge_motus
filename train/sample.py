@@ -126,7 +126,11 @@ def inference_sample(model, batch: Dict, config) -> Tuple[torch.Tensor, torch.Te
     return predicted_frames, predicted_actions
 
 
-def compute_action_metrics(predicted_actions: torch.Tensor, ground_truth_actions: torch.Tensor) -> Dict[str, float]:
+def compute_action_metrics(
+    predicted_actions: torch.Tensor,
+    ground_truth_actions: torch.Tensor,
+    action_mask: Optional[torch.Tensor] = None,
+) -> Dict[str, float]:
     """
     Compute action prediction metrics (MSE and L2 error).
     
@@ -137,19 +141,36 @@ def compute_action_metrics(predicted_actions: torch.Tensor, ground_truth_actions
     Returns:
         Dictionary containing MSE and L2 error metrics
     """
-    # Compute MSE loss
     mse_loss = F.mse_loss(predicted_actions, ground_truth_actions, reduction='none').float()
-    mse_loss_per_sample = mse_loss.reshape(predicted_actions.shape[0], -1).mean(1)
-    
-    # Compute L2 error (RMSE)
     l2_loss = mse_loss.sqrt() / (1 + 1e-3)
-    l2_loss_per_sample = l2_loss.reshape(predicted_actions.shape[0], -1).mean(1)
+
+    if action_mask is not None:
+        mask = action_mask.to(device=predicted_actions.device, dtype=mse_loss.dtype)
+        while mask.ndim < predicted_actions.ndim:
+            mask = mask.unsqueeze(-1)
+        if mask.shape != predicted_actions.shape:
+            if all(m == p or m == 1 for m, p in zip(mask.shape, predicted_actions.shape)):
+                mask = mask.expand_as(predicted_actions)
+            else:
+                raise ValueError(
+                    f"action_mask shape {tuple(mask.shape)} does not match predicted_actions shape {tuple(predicted_actions.shape)}"
+                )
+
+        denom = mask.reshape(predicted_actions.shape[0], -1).sum(1).clamp_min(1.0)
+        mse_loss_per_sample = (mse_loss * mask).reshape(predicted_actions.shape[0], -1).sum(1) / denom
+        l2_loss_per_sample = (l2_loss * mask).reshape(predicted_actions.shape[0], -1).sum(1) / denom
+        valid_ratio = mask.float().mean().item()
+    else:
+        mse_loss_per_sample = mse_loss.reshape(predicted_actions.shape[0], -1).mean(1)
+        l2_loss_per_sample = l2_loss.reshape(predicted_actions.shape[0], -1).mean(1)
+        valid_ratio = 1.0
     
     return {
         'mse_loss': mse_loss_per_sample.mean().item(),
         'l2_error': l2_loss_per_sample.mean().item(),
         'mse_std': mse_loss_per_sample.std().item(),
-        'l2_std': l2_loss_per_sample.std().item()
+        'l2_std': l2_loss_per_sample.std().item(),
+        'mask_valid_ratio': valid_ratio,
     }
 
 
@@ -183,7 +204,10 @@ def evaluate_model(model, dataloader, accelerator, config, num_eval_batches: int
         # Action metrics (local)
         if 'action_sequence' in batch and predicted_actions is not None:
             gt_actions = batch['action_sequence'][:, :predicted_actions.shape[1]].to(predicted_actions.device)
-            action_metrics = compute_action_metrics(predicted_actions, gt_actions)
+            action_mask = batch.get('action_mask', None)
+            if action_mask is not None:
+                action_mask = action_mask[:, :predicted_actions.shape[1]].to(predicted_actions.device)
+            action_metrics = compute_action_metrics(predicted_actions, gt_actions, action_mask)
             for key, value in action_metrics.items():
                 metrics[f'action_{key}'].append(value)
         

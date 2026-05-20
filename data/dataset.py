@@ -210,6 +210,10 @@ def create_dataset(config: OmegaConf, val: bool = False):
             params['max_episodes'] = config.dataset.max_episodes
         if hasattr(config.dataset, 'image_aug'):
             params['image_aug'] = config.dataset.image_aug and not val
+        if hasattr(config.common, 'action_dim'):
+            params['target_action_dim'] = config.common.action_dim
+        if hasattr(config.common, 'state_dim'):
+            params['target_state_dim'] = config.common.state_dim
 
         # Add VLM checkpoint path
         if hasattr(config.model, 'vlm') and hasattr(config.model.vlm, 'checkpoint_path'):
@@ -310,6 +314,10 @@ def collate_fn(batch: List[Optional[Dict[str, Any]]]) -> Optional[Dict[str, Any]
     first_frames = torch.stack([sample['first_frame'] for sample in batch])
     video_frames = torch.stack([sample['video_frames'] for sample in batch])
     action_sequences = torch.stack([sample['action_sequence'] for sample in batch])
+    action_masks = torch.stack([
+        sample.get('action_mask', torch.ones_like(sample['action_sequence'], dtype=torch.bool))
+        for sample in batch
+    ])
     has_initial_state = all(('initial_state' in sample and sample['initial_state'] is not None) for sample in batch)
     initial_states = torch.stack([sample['initial_state'] for sample in batch]) if has_initial_state else None
     
@@ -329,6 +337,7 @@ def collate_fn(batch: List[Optional[Dict[str, Any]]]) -> Optional[Dict[str, Any]
         'first_frame': first_frames,             # [B, C, H, W]
         'video_frames': video_frames,            # [B, F, C, H, W]
         'action_sequence': action_sequences,     # [B, F, D]
+        'action_mask': action_masks,             # [B, F, D]
         'vlm_inputs': processed_vlm_inputs,
         'language_embedding': processed_language_embeddings,
     }

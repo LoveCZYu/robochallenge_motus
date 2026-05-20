@@ -162,7 +162,7 @@ def normalize_actions_with_quantiles(
     *,
     clip: bool = True,
 ) -> torch.Tensor:
-    """
+    r"""
     Normalize to [0, 1] using quantiles: optional clipping to [q_low, q_high] then linear scaling.
 
     Formulas:
@@ -193,4 +193,3 @@ def normalize_actions_with_quantiles(
 
     normalized = (x - q_low) / q_range
     return torch.from_numpy(normalized).float()
-

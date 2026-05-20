@@ -231,3 +231,10 @@ datasets/*
 scripts_new/
 scripts/run_local.sh
 scripts/manual_multi_node_srun.sh
+
+checkpoints/
+wandb/
+outputs/
+*.pt
+*.bin
+*.ckpt

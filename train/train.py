@@ -40,14 +40,22 @@ logger = logging.getLogger(__name__)
 
 def setup_logging(rank: int = 0, log_level: str = "INFO"):
     """Setup logging configuration."""
-    # Temporarily set to DEBUG for NaN debugging
-    if log_level == "INFO":
-        log_level = "DEBUG"
     logging.basicConfig(
         level=getattr(logging, log_level.upper()),
         format=f'[Rank {rank}] %(asctime)s - %(name)s - %(levelname)s - %(message)s',
-        datefmt='%Y-%m-%d %H:%M:%S'
+        datefmt='%Y-%m-%d %H:%M:%S',
+        force=True,
     )
+    for noisy_logger in [
+        "filelock",
+        "fsspec",
+        "fsspec.local",
+        "httpcore",
+        "httpx",
+        "urllib3",
+        "datasets",
+    ]:
+        logging.getLogger(noisy_logger).setLevel(logging.WARNING)
     # Suppress specific distributed warnings that are noisy but harmless for our flow
     warnings.filterwarnings(
         "ignore",
@@ -281,6 +289,9 @@ class UniDiffuserTrainer:
         if state is not None:
             state = state.to(self.device, dtype=self.dtype)      # [B, state_dim]
         actions = batch['action_sequence'].to(self.device, dtype=self.dtype)  # [B, action_chunk_size, action_dim]
+        action_mask = batch.get('action_mask', None)
+        if action_mask is not None:
+            action_mask = action_mask.to(self.device)
         # Handle VLM inputs - it's a Dict[str, Tensor] from collate_fn
         vlm_inputs = batch['vlm_inputs']
         if vlm_inputs is not None:
@@ -296,6 +307,7 @@ class UniDiffuserTrainer:
             video_frames=video_frames,
             state=state,
             actions=actions,
+            action_mask=action_mask,
             language_embeddings=language_embeddings,  # For WAN cross attention
             vlm_inputs=vlm_inputs,  # Complete VLM inputs from dataset
             return_dict=True
@@ -439,6 +451,14 @@ class UniDiffuserTrainer:
 
 def create_model_and_optimizer(config: OmegaConf) -> tuple:
     """Create UniDiffuser model and optimizer from config."""
+    model_start = time.time()
+    logger.info(
+        "create_model_and_optimizer start: load_pretrained_backbones=%s finetune_ckpt=%s local_rank=%s cuda_current_device=%s",
+        getattr(config.model, 'load_pretrained_backbones', None),
+        getattr(config.finetune, 'checkpoint_path', None) if hasattr(config, 'finetune') else None,
+        os.environ.get("LOCAL_RANK", "0"),
+        torch.cuda.current_device() if torch.cuda.is_available() else "cpu",
+    )
     # Create Motus config
     model_config = MotusConfig(
         wan_checkpoint_path=config.model.wan.checkpoint_path,
@@ -472,13 +492,18 @@ def create_model_and_optimizer(config: OmegaConf) -> tuple:
     )
     
     # Create model (Accelerator will handle device placement and DDP)
+    logger.info("Instantiating Motus model...")
+    motus_start = time.time()
     model = Motus(model_config)
+    logger.info("Motus model instantiated in %.1fs", time.time() - motus_start)
     
     # Optimizer - parameter groups for separate WAN (video model) learning rate
     base_lr = float(config.training.learning_rate)
     wan_lr = float(getattr(config.training, 'wan_learning_rate', base_lr))
 
     # Collect WAN params explicitly (exclude VAE, we only train diffusion WAN)
+    param_start = time.time()
+    logger.info("Collecting trainable parameters...")
     wan_params = [p for p in model.video_model.wan_model.parameters() if p.requires_grad]
     all_trainable = [p for p in model.parameters() if p.requires_grad]
     wan_param_ids = {id(p) for p in wan_params}
@@ -490,31 +515,72 @@ def create_model_and_optimizer(config: OmegaConf) -> tuple:
     if len(wan_params) > 0:
         param_groups.append({'params': wan_params, 'lr': wan_lr})
 
+    logger.info(
+        "Trainable parameters collected in %.1fs: other=%.2fM wan=%.2fM total=%.2fM",
+        time.time() - param_start,
+        sum(p.numel() for p in other_params) / 1e6,
+        sum(p.numel() for p in wan_params) / 1e6,
+        sum(p.numel() for p in all_trainable) / 1e6,
+    )
+
+    optimizer_start = time.time()
+    logger.info("Creating AdamW optimizer...")
     optimizer = torch.optim.AdamW(
         param_groups,
         weight_decay=config.training.weight_decay,
         betas=(0.9, 0.95)
     )
+    logger.info("AdamW optimizer created in %.1fs", time.time() - optimizer_start)
     
     # Scheduler
+    scheduler_start = time.time()
+    logger.info("Creating scheduler...")
     scheduler = create_scheduler(optimizer, config)
+    logger.info("Scheduler created in %.1fs", time.time() - scheduler_start)
+    logger.info("create_model_and_optimizer finished in %.1fs", time.time() - model_start)
     
     return model, optimizer, scheduler
 
 def create_dataloaders(config: OmegaConf, rank: int, world_size: int) -> tuple:
     """Create train and validation dataloaders from config."""
-    train_dataset = create_dataset(config, val=False)
-    val_dataset = create_dataset(config, val=True)
+    def _env_flag(name: str, default: str = "0") -> bool:
+        value = os.environ.get(name, default).strip().lower()
+        return value not in {"", "0", "false", "no", "off"}
+
+    disable_val_dataset = _env_flag("DISABLE_VAL_DATASET")
+
+    def _create_configured_datasets():
+        start = time.time()
+        logger.info("Rank %d: creating train dataset...", rank)
+        train = create_dataset(config, val=False)
+        logger.info("Rank %d: train dataset ready in %.1fs", rank, time.time() - start)
+        if disable_val_dataset:
+            if rank == 0:
+                logger.info("DISABLE_VAL_DATASET=1, skipping validation dataset initialization.")
+            return train, None
+        val_start = time.time()
+        logger.info("Rank %d: creating validation dataset...", rank)
+        val = create_dataset(config, val=True)
+        logger.info("Rank %d: validation dataset ready in %.1fs", rank, time.time() - val_start)
+        return train, val
+
+    logger.info("Rank %d/%d: creating datasets in parallel.", rank, world_size)
+    train_dataset, val_dataset = _create_configured_datasets()
 
     # Samplers
     if world_size > 1:
         train_sampler = DistributedSampler(train_dataset, num_replicas=world_size, rank=rank)
-        val_sampler = DistributedSampler(val_dataset, num_replicas=world_size, rank=rank)
+        if val_dataset is not None:
+            val_sampler = DistributedSampler(val_dataset, num_replicas=world_size, rank=rank)
+        else:
+            val_sampler = None
     else:
         train_sampler = None
         val_sampler = None
     
     # Dataloaders
+    loader_start = time.time()
+    logger.info("Rank %d: creating train DataLoader...", rank)
     train_dataloader = DataLoader(
         train_dataset,
         batch_size=config.training.batch_size,
@@ -525,17 +591,25 @@ def create_dataloaders(config: OmegaConf, rank: int, world_size: int) -> tuple:
         collate_fn=collate_fn,
         drop_last=True,
     )
+    logger.info("Rank %d: train DataLoader ready in %.1fs", rank, time.time() - loader_start)
     
-    val_dataloader = DataLoader(
-        val_dataset,
-        batch_size=config.training.batch_size,
-        shuffle=False,
-        sampler=val_sampler,
-        num_workers=config.system.num_workers,
-        pin_memory=config.system.pin_memory,
-        collate_fn=collate_fn,
-        drop_last=False,
-    )
+    val_dataloader = None
+    if val_dataset is not None:
+        val_loader_start = time.time()
+        logger.info("Rank %d: creating validation DataLoader...", rank)
+        val_dataloader = DataLoader(
+            val_dataset,
+            batch_size=config.training.batch_size,
+            shuffle=False,
+            sampler=val_sampler,
+            num_workers=config.system.num_workers,
+            pin_memory=config.system.pin_memory,
+            collate_fn=collate_fn,
+            drop_last=False,
+        )
+        logger.info("Rank %d: validation DataLoader ready in %.1fs", rank, time.time() - val_loader_start)
+    elif rank == 0:
+        logger.info("Validation dataloader disabled; training will run without periodic validation.")
     
     return train_dataloader, val_dataloader
 
@@ -557,6 +631,7 @@ def main():
                        help="Logging backends to use")
     parser.add_argument("--wandb_project", type=str, default=None, help="Override WandB project name")
     parser.add_argument("--run_name", type=str, default=None, help="Override run name")
+    parser.add_argument("--log_interval", type=int, default=None, help="Override logging interval")
     
     # DeepSpeed settings
     parser.add_argument("--deepspeed", type=str, default=None, help="Path to DeepSpeed config file")
@@ -574,6 +649,8 @@ def main():
         config.logging.wandb_project = args.wandb_project
     if args.run_name is not None:
         config.logging.run_name = args.run_name
+    if args.log_interval is not None:
+        config.system.log_interval = args.log_interval
     # Decide backbone loading policy:
     # If resuming or finetuning from a pretrain checkpoint, skip loading WAN/VLM pretrained weights.
     try:
@@ -610,6 +687,15 @@ def main():
     rank = accelerator.process_index
     world_size = accelerator.num_processes
     setup_logging(rank, args.log_level)
+    if torch.cuda.is_available():
+        torch.cuda.set_device(accelerator.local_process_index)
+        logger.info(
+            "CUDA device set for rank %d: local_process_index=%d current_device=%d device=%s",
+            rank,
+            accelerator.local_process_index,
+            torch.cuda.current_device(),
+            accelerator.device,
+        )
     
     # Handle report_to settings - expand "all" to individual backends
     report_to = config.logging.report_to

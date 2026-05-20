@@ -8,6 +8,7 @@ import logging
 import sys
 import os
 import json
+import time
 from pathlib import Path
 
 from wan.modules.model import WanModel, sinusoidal_embedding_1d
@@ -55,11 +56,19 @@ class WanVideoModel(nn.Module):
         }[precision]
         
         # Initialize WAN model
+        start = time.time()
+        logger.info("Constructing WAN backbone module on device=%s precision=%s", self.device, self.precision)
         self.wan_model = WanModel(**model_config)
+        logger.info("Constructed WAN backbone module in %.1fs; moving to device...", time.time() - start)
+        move_start = time.time()
         self.wan_model.to(device=self.device, dtype=self.precision)
+        logger.info("Moved WAN backbone to %s in %.1fs", self.device, time.time() - move_start)
 
         # Initialize VAE
+        vae_start = time.time()
+        logger.info("Initializing WAN VAE from %s", vae_path)
         self.vae = Wan2_2_VAE(vae_pth=vae_path, device=self.device)
+        logger.info("WAN VAE initialized in %.1fs", time.time() - vae_start)
         
         logger.info(f"WAN Video Model initialized with {sum(p.numel() for p in self.wan_model.parameters()):,} parameters")
     
@@ -209,13 +218,15 @@ class WanVideoModel(nn.Module):
         with open(config_json_path, 'r') as f:
             model_config = json.load(f)
         # Create model without loading WAN weights
+        logger.info("Creating WanVideoModel from config only: config=%s vae=%s device=%s", config_path, vae_path, device)
+        start = time.time()
         model = cls(
             model_config=model_config,
             vae_path=vae_path,
             device=device,
             precision=precision
         )
-        logger.info("Initialized WAN model from config only (no WAN weights loaded)")
+        logger.info("Initialized WAN model from config only (no WAN weights loaded) in %.1fs", time.time() - start)
         return model
 
     @classmethod
@@ -250,12 +261,21 @@ class WanVideoModel(nn.Module):
                 model_config = json.load(f)
         
         # Create model
+        create_start = time.time()
+        logger.info(
+            "Creating WanVideoModel from config=%s checkpoint=%s vae=%s device=%s",
+            config_path,
+            checkpoint_path,
+            vae_path,
+            device,
+        )
         model = cls(
             model_config=model_config,
             vae_path=vae_path,
             device=device,
             precision=precision
         )
+        logger.info("WanVideoModel shell created in %.1fs", time.time() - create_start)
         
         # Load WAN weights - support directory and file formats
         try:

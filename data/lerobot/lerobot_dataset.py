@@ -8,6 +8,8 @@ to match Motus' unified dataset interface (aligned with `Motus/data/dataset.py::
 import os
 import random
 import logging
+import io
+import hashlib
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 import json
@@ -28,12 +30,193 @@ from utils.vlm_utils import preprocess_vlm_messages
 from data.utils.image_utils import resize_with_padding, tensor_to_pil
 from data.utils.norm import normalize_actions, load_normalization_stats
 
-from lerobot.datasets.lerobot_dataset import LeRobotDataset, LeRobotDatasetMetadata, MultiLeRobotDataset
+import lerobot.datasets.lerobot_dataset as lerobot_dataset_module
+from lerobot.datasets.lerobot_dataset import LeRobotDataset, LeRobotDatasetMetadata
 from lerobot.datasets.video_utils import decode_video_frames
 
 warnings.filterwarnings("ignore", category=FutureWarning, message=".*multichannel.*")
 
 logger = logging.getLogger(__name__)
+
+_ORIGINAL_LEROBOT_CHECK_TIMESTAMPS_SYNC = lerobot_dataset_module.check_timestamps_sync
+_LEROBOT_TIMESTAMP_CHECK_DISABLED = False
+
+
+def _disable_lerobot_timestamp_check() -> None:
+    """Skip LeRobot's eager full-column timestamp validation during dataset startup."""
+    global _LEROBOT_TIMESTAMP_CHECK_DISABLED
+    if _LEROBOT_TIMESTAMP_CHECK_DISABLED:
+        return
+
+    def _noop_check_timestamps_sync(*args, **kwargs):
+        return None
+
+    lerobot_dataset_module.check_timestamps_sync = _noop_check_timestamps_sync
+    _LEROBOT_TIMESTAMP_CHECK_DISABLED = True
+    logger.info("Disabled LeRobot eager timestamp sync check for faster startup.")
+
+
+def _enable_lerobot_timestamp_check() -> None:
+    global _LEROBOT_TIMESTAMP_CHECK_DISABLED
+    if not _LEROBOT_TIMESTAMP_CHECK_DISABLED:
+        return
+    lerobot_dataset_module.check_timestamps_sync = _ORIGINAL_LEROBOT_CHECK_TIMESTAMPS_SYNC
+    _LEROBOT_TIMESTAMP_CHECK_DISABLED = False
+    logger.info("Enabled LeRobot eager timestamp sync check.")
+
+
+class _MotusMultiLeRobotDataset(data.Dataset):
+    """Multi-LeRobot wrapper that avoids aggregating stats across different robot shapes."""
+
+    def __init__(
+        self,
+        repo_ids: List[str],
+        root: str,
+        episodes: Optional[Dict[str, List[int]]] = None,
+        image_transforms: Optional[Any] = None,
+        delta_timestamps: Optional[dict] = None,
+        tolerances_s: Optional[dict] = None,
+        download_videos: bool = True,
+        video_backend: Optional[str] = None,
+        skip_timestamp_check: bool = False,
+    ):
+        super().__init__()
+        self.repo_ids = repo_ids
+        self.root = Path(root)
+        self.tolerances_s = tolerances_s if tolerances_s else dict.fromkeys(repo_ids, 0.0001)
+        self.image_transforms = image_transforms
+        self.delta_timestamps = delta_timestamps
+        if skip_timestamp_check:
+            _disable_lerobot_timestamp_check()
+        else:
+            _enable_lerobot_timestamp_check()
+
+        start_time = time.time()
+        self._datasets = []
+        total_repos = len(repo_ids)
+        logger.info("Initializing %d LeRobot repos from root=%s", total_repos, self.root)
+        for repo_idx, repo_id in enumerate(repo_ids, start=1):
+            repo_start = time.time()
+            selected_episodes = episodes[repo_id] if episodes else None
+            if selected_episodes is not None:
+                info_path = self.root / repo_id / "meta" / "info.json"
+                try:
+                    with open(info_path, "r", encoding="utf-8") as f:
+                        total_episodes = int(json.load(f)["total_episodes"])
+                    if len(selected_episodes) == total_episodes and selected_episodes == list(range(total_episodes)):
+                        selected_episodes = None
+                except Exception:
+                    pass
+            logger.info(
+                "Loading LeRobot repo %d/%d: %s (episodes=%s)",
+                repo_idx,
+                total_repos,
+                repo_id,
+                len(selected_episodes) if selected_episodes is not None else "all",
+            )
+            dataset = LeRobotDataset(
+                repo_id,
+                root=self.root / repo_id,
+                episodes=selected_episodes,
+                image_transforms=image_transforms,
+                delta_timestamps=delta_timestamps,
+                tolerance_s=self.tolerances_s[repo_id],
+                download_videos=download_videos,
+                video_backend=video_backend,
+            )
+            self._datasets.append(dataset)
+            logger.info(
+                "Loaded LeRobot repo %d/%d: %s episodes=%d frames=%d elapsed=%.1fs",
+                repo_idx,
+                total_repos,
+                repo_id,
+                dataset.num_episodes,
+                dataset.num_frames,
+                time.time() - repo_start,
+            )
+
+        logger.info(
+            "Finished initializing %d LeRobot repos: total_episodes=%d total_frames=%d elapsed=%.1fs",
+            total_repos,
+            self.num_episodes,
+            self.num_frames,
+            time.time() - start_time,
+        )
+
+        feature_start = time.time()
+        intersection_features = set(self._datasets[0].features)
+        for ds in self._datasets:
+            intersection_features.intersection_update(ds.features)
+        if len(intersection_features) == 0:
+            raise RuntimeError("Multiple LeRobot repos have no common feature keys.")
+
+        self.disabled_features = set()
+        for repo_id, ds in zip(self.repo_ids, self._datasets):
+            extra_keys = set(ds.features).difference(intersection_features)
+            if extra_keys:
+                logger.warning(
+                    "keys %s of %s were disabled as they are not contained in all other datasets.",
+                    extra_keys,
+                    repo_id,
+                )
+            self.disabled_features.update(extra_keys)
+
+        # Motus normalizes per task later and pads/truncates action/state to target dims, so a single
+        # aggregate stats dict is neither needed nor valid for mixed embodiments.
+        self.stats = {}
+        logger.info(
+            "Computed multi-repo feature intersection: kept=%d disabled=%d elapsed=%.1fs",
+            len(intersection_features),
+            len(self.disabled_features),
+            time.time() - feature_start,
+        )
+
+    @property
+    def features(self):
+        features = {}
+        for dataset in self._datasets:
+            features.update({k: v for k, v in dataset.hf_features.items() if k not in self.disabled_features})
+        return features
+
+    @property
+    def num_frames(self) -> int:
+        return sum(d.num_frames for d in self._datasets)
+
+    @property
+    def num_episodes(self) -> int:
+        return sum(d.num_episodes for d in self._datasets)
+
+    @property
+    def fps(self) -> int:
+        return self._datasets[0].meta.info["fps"]
+
+    @property
+    def video(self) -> bool:
+        return self._datasets[0].meta.info.get("video", False)
+
+    def __len__(self):
+        return self.num_frames
+
+    def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
+        if idx >= len(self):
+            raise IndexError(f"Index {idx} out of bounds.")
+
+        start_idx = 0
+        dataset_idx = 0
+        for dataset in self._datasets:
+            if idx >= start_idx + dataset.num_frames:
+                start_idx += dataset.num_frames
+                dataset_idx += 1
+                continue
+            break
+        else:
+            raise AssertionError("Index should map to one of the underlying datasets.")
+
+        item = self._datasets[dataset_idx][idx - start_idx]
+        item["dataset_index"] = torch.tensor(dataset_idx)
+        for data_key in self.disabled_features:
+            item.pop(data_key, None)
+        return item
 
 
 class LeRobotMotusDataset(data.Dataset):
@@ -147,6 +330,16 @@ class LeRobotMotusDataset(data.Dataset):
         video_backend: Optional[str] = None,
 
         embodiment_type: str = "aloha_agilex_2", # for loading normalization statistics
+        normalization: str = "stat_json",
+        action_schema: str = "pad",
+        target_action_dim: Optional[int] = None,
+        target_state_dim: Optional[int] = None,
+        recursive_task_discovery: bool = False,
+        use_manifest_cache: bool = True,
+        refresh_manifest_cache: bool = False,
+        manifest_cache_path: Optional[str] = None,
+        skip_lerobot_timestamp_check: bool = False,
+        camera_keys: Optional[List[str]] = None,
         task_mode: str = "single", # "single" or "multi"
         task_name: str = "null",
         **kwargs
@@ -183,6 +376,20 @@ class LeRobotMotusDataset(data.Dataset):
         self.image_aug = image_aug # No extra augmentation on LeRobot side for now
         self.task_mode = task_mode
         self.task_name = task_name
+        self.normalization = str(normalization or "none").lower()
+        self.action_schema = str(action_schema or "pad").lower()
+        self.target_action_dim = int(target_action_dim) if target_action_dim is not None else None
+        self.target_state_dim = int(target_state_dim) if target_state_dim is not None else self.target_action_dim
+        self.recursive_task_discovery = bool(recursive_task_discovery)
+        self.use_manifest_cache = bool(use_manifest_cache)
+        self.refresh_manifest_cache = bool(refresh_manifest_cache)
+        self.manifest_cache_path = manifest_cache_path
+        self.skip_lerobot_timestamp_check = bool(skip_lerobot_timestamp_check)
+        self.requested_camera_keys = list(camera_keys) if camera_keys is not None else None
+        if self.skip_lerobot_timestamp_check:
+            _disable_lerobot_timestamp_check()
+        else:
+            _enable_lerobot_timestamp_check()
         
         # ---- T5 fallback config (lazy init) ----
         self.enable_t5_fallback = bool(enable_t5_fallback)
@@ -208,9 +415,25 @@ class LeRobotMotusDataset(data.Dataset):
 
         # ---- Select episode subset (optional) ----
         # Read-only metadata to get total_episodes, avoiding parquet reads while conversion is ongoing.
+        init_start = time.time()
+        logger.info(
+            "Starting LeRobotMotusDataset init: task_mode=%s task_name=%s root=%s max_episodes=%s",
+            self.task_mode,
+            self.task_name,
+            self.root,
+            self.max_episodes,
+        )
         if self.task_mode == "single":
+            meta_start = time.time()
+            logger.info("Loading single LeRobot metadata: repo_id=%s root=%s", self.repo_id, self.root)
             meta = LeRobotDatasetMetadata(self.repo_id, root=self.root)
             total_eps = int(meta.total_episodes)
+            logger.info(
+                "Loaded single LeRobot metadata: total_episodes=%d total_frames=%d elapsed=%.1fs",
+                total_eps,
+                int(meta.total_frames),
+                time.time() - meta_start,
+            )
             
             all_ep_ids = list(range(total_eps))
             rng = random.Random(0)
@@ -221,42 +444,189 @@ class LeRobotMotusDataset(data.Dataset):
 
             self.episode_ids = all_ep_ids
         elif self.task_mode == "multi":
+            manifest = None
+            if self.use_manifest_cache and not self.refresh_manifest_cache:
+                logger.info("Checking LeRobot manifest cache: %s", self._manifest_path())
+                manifest = self._load_manifest_cache()
+                if manifest is not None:
+                    logger.info(
+                        "Loaded LeRobot manifest cache with %d repos from %s",
+                        len(manifest["repos"]),
+                        self._manifest_path(),
+                    )
+
             if self.task_name == None:
-                self.repo_ids = [task_name for task_name in os.listdir(self.root) if os.path.isdir(os.path.join(self.root, task_name))]
+                if manifest is not None:
+                    self.repo_ids = [repo["repo_id"] for repo in manifest["repos"]]
+                else:
+                    discover_start = time.time()
+                    logger.info(
+                        "Discovering LeRobot repos under %s (recursive=%s)",
+                        self.root,
+                        self.recursive_task_discovery,
+                    )
+                    self.repo_ids = self._discover_repo_ids(self.root, recursive=self.recursive_task_discovery)
+                    logger.info(
+                        "Discovered %d LeRobot repos in %.1fs",
+                        len(self.repo_ids),
+                        time.time() - discover_start,
+                    )
             elif isinstance(self.task_name, list):
                 self.repo_ids = self.task_name
                 for task_name in self.repo_ids:
-                    if not os.path.isdir(os.path.join(self.root, task_name)):
+                    if not self._is_lerobot_repo(Path(self.root) / task_name):
                         raise ValueError(f"Task {task_name} not found in {self.root}")
             elif isinstance(self.task_name, str):
-                if not os.path.isdir(os.path.join(self.root, self.task_name)):
+                if not self._is_lerobot_repo(Path(self.root) / self.task_name):
                     raise ValueError(f"Task {self.task_name} not found in {self.root}")
                 self.repo_ids = [self.task_name]
             else:
                 raise ValueError(f"Invalid task name: {self.task_name}")
-            metas = [LeRobotDatasetMetadata(task_name, root=os.path.join(self.root, task_name)) for task_name in self.repo_ids]
-            self.episode_ids = {task_name: list(range(int(meta.total_episodes))) for task_name, meta in zip(self.repo_ids, metas)}
+            if len(self.repo_ids) == 0:
+                raise ValueError(f"No LeRobot repos found under {self.root}")
 
-        
-        
+            repo_manifest = None
+            if manifest is not None:
+                by_repo = {repo["repo_id"]: repo for repo in manifest["repos"]}
+                if all(repo_id in by_repo for repo_id in self.repo_ids):
+                    repo_manifest = by_repo
+                else:
+                    logger.info("LeRobot manifest cache does not cover requested task_name subset; reading metadata.")
+
+            if repo_manifest is not None:
+                episode_start = time.time()
+                self.episode_ids = {
+                    repo_id: list(range(int(repo_manifest[repo_id]["total_episodes"])))
+                    for repo_id in self.repo_ids
+                }
+                logger.info(
+                    "Built episode id lists from manifest: repos=%d total_episodes=%d elapsed=%.1fs",
+                    len(self.repo_ids),
+                    sum(len(ep_ids) for ep_ids in self.episode_ids.values()),
+                    time.time() - episode_start,
+                )
+            else:
+                meta_start = time.time()
+                logger.info("Loading LeRobot metadata for %d repos", len(self.repo_ids))
+                metas = [
+                    LeRobotDatasetMetadata(task_name, root=os.path.join(self.root, task_name))
+                    for task_name in self.repo_ids
+                ]
+                self.episode_ids = {
+                    task_name: list(range(int(meta.total_episodes)))
+                    for task_name, meta in zip(self.repo_ids, metas)
+                }
+                logger.info(
+                    "Loaded LeRobot metadata for %d repos: total_episodes=%d elapsed=%.1fs",
+                    len(self.repo_ids),
+                    sum(len(ep_ids) for ep_ids in self.episode_ids.values()),
+                    time.time() - meta_start,
+                )
+                if self.use_manifest_cache and self.task_name is None:
+                    manifest_start = time.time()
+                    manifest = self._write_manifest_cache(self.repo_ids, metas)
+                    repo_manifest = {
+                        repo["repo_id"]: repo for repo in manifest["repos"]
+                    } if manifest is not None else None
+                    logger.info(
+                        "Manifest cache write step finished: success=%s elapsed=%.1fs",
+                        manifest is not None,
+                        time.time() - manifest_start,
+                    )
+
+        if self.action_schema in {"canonical", "canonical_names"}:
+            schema_start = time.time()
+            if self.task_mode == "multi":
+                if 'repo_manifest' in locals() and repo_manifest is not None:
+                    self._task_action_names = [
+                        repo_manifest[repo_id].get("action_names")
+                        or self._load_lerobot_feature_names(Path(self.root) / repo_id, ("action", "actions"))
+                        for repo_id in self.repo_ids
+                    ]
+                    self._task_state_names = [
+                        repo_manifest[repo_id].get("state_names")
+                        or self._load_lerobot_feature_names(Path(self.root) / repo_id, ("state", "observation.state"))
+                        for repo_id in self.repo_ids
+                    ]
+                else:
+                    self._task_action_names = [
+                        self._load_lerobot_feature_names(Path(self.root) / repo_id, ("action", "actions"))
+                        for repo_id in self.repo_ids
+                    ]
+                    self._task_state_names = [
+                        self._load_lerobot_feature_names(Path(self.root) / repo_id, ("state", "observation.state"))
+                        for repo_id in self.repo_ids
+                    ]
+            else:
+                self._task_action_names = [self._load_lerobot_feature_names(Path(self.root), ("action", "actions"))]
+                self._task_state_names = [self._load_lerobot_feature_names(Path(self.root), ("state", "observation.state"))]
+
+            self.canonical_action_names = self._build_canonical_names(self._task_action_names)
+            self.canonical_state_names = self._build_canonical_names(self._task_state_names)
+            if self.target_action_dim is None:
+                self.target_action_dim = len(self.canonical_action_names)
+            if self.target_state_dim is None:
+                self.target_state_dim = len(self.canonical_state_names)
+            if self.target_action_dim != len(self.canonical_action_names):
+                raise ValueError(
+                    f"Configured action_dim={self.target_action_dim} does not match canonical action schema "
+                    f"size={len(self.canonical_action_names)}"
+                )
+            if self.target_state_dim != len(self.canonical_state_names):
+                raise ValueError(
+                    f"Configured state_dim={self.target_state_dim} does not match canonical state schema "
+                    f"size={len(self.canonical_state_names)}"
+                )
+            logger.info(
+                "Using canonical action/state schema: action_dim=%d state_dim=%d elapsed=%.1fs",
+                len(self.canonical_action_names),
+                len(self.canonical_state_names),
+                time.time() - schema_start,
+            )
+            logger.info("Canonical action names: %s", self.canonical_action_names)
+        else:
+            self._task_action_names = None
+            self._task_state_names = None
+            self.canonical_action_names = None
+            self.canonical_state_names = None
+
         # Video backend: use pyav by default (more memory efficient than torchcodec)
         # torchcodec may cause std::bad_alloc errors due to higher memory usage
         resolved_video_backend = video_backend if video_backend is not None else "pyav"
         logger.info(f"Using video backend: {resolved_video_backend} (pyav is more memory efficient)")
         if self.task_mode == "single":
+            dataset_start = time.time()
+            logger.info("Initializing single LeRobotDataset: repo_id=%s episodes=%d", self.repo_id, len(self.episode_ids))
             self.lerobot_dataset = LeRobotDataset(
                 repo_id=self.repo_id, 
                 root=self.root, 
                 episodes=self.episode_ids,
                 video_backend=resolved_video_backend
             )
+            logger.info(
+                "Single LeRobotDataset ready: episodes=%d frames=%d elapsed=%.1fs",
+                self.lerobot_dataset.num_episodes,
+                self.lerobot_dataset.num_frames,
+                time.time() - dataset_start,
+            )
         elif self.task_mode == "multi":
-            self.lerobot_dataset = MultiLeRobotDataset(
+            dataset_start = time.time()
+            logger.info(
+                "Initializing multi LeRobotDataset wrapper: repos=%d total_selected_episodes=%d",
+                len(self.repo_ids),
+                sum(len(ep_ids) for ep_ids in self.episode_ids.values()),
+            )
+            self.lerobot_dataset = _MotusMultiLeRobotDataset(
                 repo_ids=self.repo_ids, 
                 root=self.root,
                 episodes=self.episode_ids,
-                video_backend=resolved_video_backend
+                video_backend=resolved_video_backend,
+                skip_timestamp_check=self.skip_lerobot_timestamp_check,
             )
+            logger.info("Multi LeRobotDataset wrapper ready in %.1fs", time.time() - dataset_start)
+
+            index_start = time.time()
+            logger.info("Building multi-task episode/frame lookup tables")
             self.episode_id_to_task_idx = []
             self.episode_num_accumulated = []
             self.frame_num_accumulated = []
@@ -269,33 +639,33 @@ class LeRobotMotusDataset(data.Dataset):
                 
                 tmp_frame_cnt += int(self.lerobot_dataset._datasets[idx].num_frames)
                 self.frame_num_accumulated.append(tmp_frame_cnt)
+            logger.info(
+                "Built multi-task lookup tables: total_episodes=%d total_frames=%d elapsed=%.1fs",
+                tmp_episode_cnt,
+                tmp_frame_cnt,
+                time.time() - index_start,
+            )
 
         # Episode-level embedding cache (for external t5 embedding files referenced from meta/episodes.jsonl)
-        # key: global episode_index (int) ; value: torch.Tensor
-        self._episode_embedding_cache: Dict[int, torch.Tensor] = {}
+        # key: (task_idx, episode_index) ; value: torch.Tensor
+        self._episode_embedding_cache: Dict[Tuple[int, int], torch.Tensor] = {}
         
-        # Pre-compute image feature detection 
-        # Priority:
-        # 1) If `observation.images.cam_concatenated` exists, use it directly.
-        # 2) Else if cam_high + cam_left_wrist + cam_right_wrist exist, stitch them back into a concatenated view
-        # 3) Else fall back to other common single-view keys (e.g., "image").
+        # Pre-compute image feature detection.
+        camera_start = time.time()
+        logger.info("Selecting camera keys for %s dataset", self.task_mode)
         if self.task_mode == "single":
-            features = self.lerobot_dataset.features
+            feature_sets = [self.lerobot_dataset.features]
         else:
-            features = self.lerobot_dataset._datasets[0].features
-        self.has_concat = "observation.images.cam_concatenated" in features
-        self.has_three_cam = all(
-            k in features
-            for k in [
-                "observation.images.cam_high",
-                "observation.images.cam_left_wrist",
-                "observation.images.cam_right_wrist",
-            ]
-        )
+            feature_sets = [ds.features for ds in self.lerobot_dataset._datasets]
+        self._task_camera_info = [self._select_camera_keys(features) for features in feature_sets]
+        self.concat_key, self.camera_keys = self._task_camera_info[0]
+        self.has_concat = self.concat_key is not None
+        self.has_three_cam = (not self.has_concat) and len(self.camera_keys) >= 3
         
         # Fallback single-view candidates
         self.single_view_candidates = ["observation.images.main", "observation.image", "image"]
-        if not self.has_concat and not self.has_three_cam:
+        if not self.has_concat and len(self.camera_keys) == 0:
+            features = feature_sets[0]
             found_any = any(k in features for k in self.single_view_candidates)
             if not found_any:
                 # Last resort: any visual feature (video/image)
@@ -318,21 +688,464 @@ class LeRobotMotusDataset(data.Dataset):
                     raise ValueError("No image features found in dataset")
                 # Use the first visual key deterministically
                 self.single_view_candidates = [sorted(any_visual)[0]]
+            self.camera_keys = [self.single_view_candidates[0]]
+        logger.info(
+            "Selected camera keys: first_task_concat=%s first_task_cameras=%s elapsed=%.1fs",
+            self.concat_key,
+            self.camera_keys,
+            time.time() - camera_start,
+        )
         
-        # Load normalization statistics
+        # Load normalization statistics.
+        norm_start = time.time()
+        logger.info("Loading normalization stats: mode=%s embodiment=%s", self.normalization, embodiment_type)
         current_dir = Path(__file__).parent.parent  # Go up to data directory
         stat_path = current_dir / "utils" / "stat.json"
-        self.action_min, self.action_max = load_normalization_stats(str(stat_path), embodiment_type)
+        self.action_min, self.action_max = self._load_stats(stat_path, embodiment_type)
+        if self.task_mode == "multi":
+            if 'repo_manifest' in locals() and repo_manifest is not None:
+                self._task_action_stats = [
+                    self._vector_stats_from_manifest(repo_manifest.get(repo_id), "action")
+                    for repo_id in self.repo_ids
+                ]
+                self._task_state_stats = [
+                    self._vector_stats_from_manifest(repo_manifest.get(repo_id), "state")
+                    for repo_id in self.repo_ids
+                ]
+                self._task_state_stats = [
+                    stats if stats[0] is not None else self._load_lerobot_vector_stats(Path(self.root) / repo_id, ("state", "observation.state"))
+                    for stats, repo_id in zip(self._task_state_stats, self.repo_ids)
+                ]
+            else:
+                self._task_action_stats = [
+                    self._load_lerobot_vector_stats(Path(self.root) / repo_id, ("action", "actions")) for repo_id in self.repo_ids
+                ]
+                self._task_state_stats = [
+                    self._load_lerobot_vector_stats(Path(self.root) / repo_id, ("state", "observation.state")) for repo_id in self.repo_ids
+                ]
+        else:
+            self._task_action_stats = [self._load_lerobot_vector_stats(Path(self.root), ("action", "actions"))]
+            self._task_state_stats = [self._load_lerobot_vector_stats(Path(self.root), ("state", "observation.state"))]
+        logger.info("Loaded normalization stats in %.1fs", time.time() - norm_start)
 
         logger.info(f"LeRobot dataset initialized: repo_id={self.repo_id}, root={self.root}")
-        logger.info(f"Embodiment type: {embodiment_type} (for normalization statistics)")
-        logger.info(f"Image source: {'concatenated' if self.has_concat else ('three_cam' if self.has_three_cam else 'single_view')}")
+        logger.info(f"Embodiment type: {embodiment_type} (normalization={self.normalization})")
+        logger.info(f"Image source: {self.concat_key if self.has_concat else self.camera_keys}")
+        logger.info(f"Target dims: action={self.target_action_dim}, state={self.target_state_dim}")
         if self.task_mode == "single":
             logger.info(f"Selected episodes: {len(self.episode_ids)}/{total_eps}")
         elif self.task_mode == "multi":
             total_selected = sum(len(ep_ids) for ep_ids in self.episode_ids.values())
             logger.info(f"Selected episodes: {total_selected} (across {len(self.repo_ids)} repos)")
         logger.info(f"Video size: {self.video_size}, Frames: {self.num_video_frames}")
+        logger.info("Finished LeRobotMotusDataset init in %.1fs", time.time() - init_start)
+
+    @staticmethod
+    def _is_lerobot_repo(path: Path) -> bool:
+        return (path / "meta" / "info.json").exists() and (path / "meta" / "episodes.jsonl").exists()
+
+    def _discover_repo_ids(self, root: str, recursive: bool = False) -> List[str]:
+        root_path = Path(root)
+        if not root_path.exists():
+            raise FileNotFoundError(f"LeRobot root not found: {root}")
+
+        if recursive:
+            repo_roots = sorted(
+                p.parent.parent for p in root_path.rglob("meta/info.json")
+                if self._is_lerobot_repo(p.parent.parent)
+            )
+        else:
+            repo_roots = sorted(
+                p for p in root_path.iterdir()
+                if p.is_dir() and self._is_lerobot_repo(p)
+            )
+
+        return [str(p.relative_to(root_path)) for p in repo_roots]
+
+    def _manifest_path(self) -> Optional[Path]:
+        path = self.manifest_cache_path or os.environ.get("MOTUS_LEROBOT_MANIFEST_CACHE")
+        if path:
+            return Path(path)
+        if self.root is None:
+            return None
+        root_str = str(Path(self.root))
+        digest = hashlib.sha1(root_str.encode("utf-8")).hexdigest()[:12]
+        cache_root = (
+            os.environ.get("MOTUS_CACHE_DIR")
+            or os.environ.get("HF_DATASETS_CACHE")
+            or "/mnt/workspace/.cache/motus"
+        )
+        return Path(cache_root) / f"lerobot_manifest_{digest}.json"
+
+    @staticmethod
+    def _file_mtime(path: Path) -> Optional[float]:
+        try:
+            return path.stat().st_mtime
+        except OSError:
+            return None
+
+    def _load_manifest_cache(self) -> Optional[Dict[str, Any]]:
+        path = self._manifest_path()
+        if path is None:
+            logger.info("LeRobot manifest cache disabled: no cache path configured")
+            return None
+        if self.task_mode != "multi":
+            logger.info("LeRobot manifest cache skipped: task_mode=%s", self.task_mode)
+            return None
+        if not path.exists():
+            logger.info("LeRobot manifest cache miss: file does not exist: %s", path)
+            return None
+
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                manifest = json.load(f)
+        except Exception as e:
+            logger.warning(f"Failed to read LeRobot manifest cache {path}: {e}")
+            return None
+
+        if manifest.get("version") != 2:
+            logger.info("LeRobot manifest cache miss: unsupported version=%s", manifest.get("version"))
+            return None
+        if manifest.get("root") != str(Path(self.root)):
+            logger.info(
+                "LeRobot manifest cache miss: root changed cached=%s current=%s",
+                manifest.get("root"),
+                str(Path(self.root)),
+            )
+            return None
+        if bool(manifest.get("recursive_task_discovery")) != bool(self.recursive_task_discovery):
+            logger.info(
+                "LeRobot manifest cache miss: recursive flag changed cached=%s current=%s",
+                manifest.get("recursive_task_discovery"),
+                self.recursive_task_discovery,
+            )
+            return None
+
+        repos = manifest.get("repos")
+        if not isinstance(repos, list) or len(repos) == 0:
+            logger.info("LeRobot manifest cache miss: no repos in cache")
+            return None
+
+        for repo in repos:
+            repo_id = repo.get("repo_id")
+            if not repo_id:
+                logger.info("LeRobot manifest cache miss: repo entry without repo_id")
+                return None
+            repo_root = Path(self.root) / repo_id
+            info_path = repo_root / "meta" / "info.json"
+            stats_path = repo_root / "meta" / "episodes_stats.jsonl"
+            if self._file_mtime(info_path) != repo.get("info_mtime"):
+                logger.info("LeRobot manifest cache miss: info.json changed for %s", repo_id)
+                return None
+            if self._file_mtime(stats_path) != repo.get("episodes_stats_mtime"):
+                logger.info("LeRobot manifest cache miss: episodes_stats.jsonl changed for %s", repo_id)
+                return None
+
+        logger.info("LeRobot manifest cache hit: %s", path)
+        return manifest
+
+    def _write_manifest_cache(
+        self,
+        repo_ids: List[str],
+        metas: Optional[List[LeRobotDatasetMetadata]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        path = self._manifest_path()
+        if path is None or self.task_mode != "multi":
+            return None
+
+        meta_by_repo = dict(zip(repo_ids, metas)) if metas is not None else {}
+        repos = []
+        for repo_id in repo_ids:
+            repo_root = Path(self.root) / repo_id
+            info_path = repo_root / "meta" / "info.json"
+            stats_path = repo_root / "meta" / "episodes_stats.jsonl"
+
+            total_episodes = None
+            total_frames = None
+            if repo_id in meta_by_repo:
+                total_episodes = int(meta_by_repo[repo_id].total_episodes)
+                total_frames = int(meta_by_repo[repo_id].total_frames)
+            else:
+                try:
+                    with open(info_path, "r", encoding="utf-8") as f:
+                        info = json.load(f)
+                    total_episodes = int(info["total_episodes"])
+                    total_frames = int(info.get("total_frames", 0))
+                except Exception as e:
+                    logger.warning(f"Failed to read LeRobot info for manifest {info_path}: {e}")
+                    return None
+
+            action_min, action_max = self._read_lerobot_vector_stats_file(stats_path, ("action", "actions"))
+            state_min, state_max = self._read_lerobot_vector_stats_file(stats_path, ("state", "observation.state"))
+            action_names = self._read_lerobot_feature_names_file(info_path, ("action", "actions"))
+            state_names = self._read_lerobot_feature_names_file(info_path, ("state", "observation.state"))
+            repos.append({
+                "repo_id": repo_id,
+                "total_episodes": total_episodes,
+                "total_frames": total_frames,
+                "info_mtime": self._file_mtime(info_path),
+                "episodes_stats_mtime": self._file_mtime(stats_path),
+                "action_min": action_min.tolist() if action_min is not None else None,
+                "action_max": action_max.tolist() if action_max is not None else None,
+                "state_min": state_min.tolist() if state_min is not None else None,
+                "state_max": state_max.tolist() if state_max is not None else None,
+                "action_names": action_names,
+                "state_names": state_names,
+            })
+
+        manifest = {
+            "version": 2,
+            "created_at": time.time(),
+            "root": str(Path(self.root)),
+            "recursive_task_discovery": bool(self.recursive_task_discovery),
+            "repos": repos,
+        }
+
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = path.with_suffix(path.suffix + ".tmp")
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(manifest, f)
+            os.replace(tmp_path, path)
+            logger.info("Wrote LeRobot manifest cache with %d repos to %s", len(repos), path)
+        except Exception as e:
+            logger.warning(f"Failed to write LeRobot manifest cache {path}: {e}")
+            return None
+
+        return manifest
+
+    @staticmethod
+    def _vector_stats_from_manifest(repo: Optional[Dict[str, Any]], prefix: str) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+        if not repo:
+            return None, None
+        value_min = repo.get(f"{prefix}_min")
+        value_max = repo.get(f"{prefix}_max")
+        if value_min is None or value_max is None:
+            return None, None
+        return np.asarray(value_min, dtype=np.float32), np.asarray(value_max, dtype=np.float32)
+
+    @staticmethod
+    def _read_lerobot_vector_stats_file(path: Path, keys: Tuple[str, ...]) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+        mins: List[np.ndarray] = []
+        maxs: List[np.ndarray] = []
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    all_stats = json.loads(line).get("stats", {})
+                    stats = {}
+                    for key in keys:
+                        if key in all_stats:
+                            stats = all_stats[key]
+                            break
+                    if "min" in stats and "max" in stats:
+                        mins.append(np.asarray(stats["min"], dtype=np.float32))
+                        maxs.append(np.asarray(stats["max"], dtype=np.float32))
+        except Exception as e:
+            logger.warning(f"Failed to read LeRobot stats {keys} from {path}: {e}")
+            return None, None
+
+        if not mins or not maxs:
+            return None, None
+        return np.min(np.stack(mins, axis=0), axis=0), np.max(np.stack(maxs, axis=0), axis=0)
+
+    @staticmethod
+    def _read_lerobot_feature_names_file(path: Path, keys: Tuple[str, ...]) -> Optional[List[str]]:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                info = json.load(f)
+            features = info.get("features", {})
+            feature = None
+            for key in keys:
+                if key in features:
+                    feature = features[key]
+                    break
+            if feature is None:
+                return None
+            names = feature.get("names")
+            if isinstance(names, list) and all(isinstance(name, str) for name in names):
+                return names
+            shape = feature.get("shape")
+            if isinstance(shape, list) and len(shape) > 0:
+                return [f"dim_{i}" for i in range(int(shape[0]))]
+        except Exception as e:
+            logger.warning(f"Failed to read LeRobot feature names {keys} from {path}: {e}")
+        return None
+
+    @staticmethod
+    def _feature_is_visual(feature: Any) -> bool:
+        try:
+            from lerobot.datasets.video_utils import VideoFrame
+            import datasets
+            if isinstance(feature, (datasets.Image, VideoFrame)):
+                return True
+        except Exception:
+            pass
+        return isinstance(feature, dict) and feature.get("dtype") in ["video", "image"]
+
+    def _select_camera_keys(self, features: Dict[str, Any]) -> Tuple[Optional[str], List[str]]:
+        if self.requested_camera_keys:
+            missing = [k for k in self.requested_camera_keys if k not in features]
+            if missing:
+                raise ValueError(f"Requested camera keys not found in LeRobot features: {missing}")
+            return None, self.requested_camera_keys
+
+        concat_candidates = [
+            "observation.images.cam_concatenated",
+            "cam_concatenated",
+        ]
+        for key in concat_candidates:
+            if key in features:
+                return key, [key]
+
+        camera_groups = [
+            [
+                "observation.images.cam_high",
+                "observation.images.cam_left_wrist",
+                "observation.images.cam_right_wrist",
+            ],
+            ["cam_high_rgb", "cam_wrist_left_rgb", "cam_wrist_right_rgb"],
+            ["global_realsense_rgb", "arm_realsense_rgb", "right_realsense_rgb"],
+            ["main_realsense_rgb", "handeye_realsense_rgb", "side_realsense_rgb"],
+            ["global_realsense_rgb", "handeye_realsense_rgb"],
+        ]
+        for group in camera_groups:
+            if all(k in features for k in group):
+                return None, group
+
+        visual = sorted(k for k, ft in features.items() if self._feature_is_visual(ft))
+        return None, visual[:1]
+
+    def _load_stats(self, stat_path: Path, embodiment_type: str) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+        if self.normalization not in {"stat_json", "legacy"}:
+            return None, None
+        try:
+            return load_normalization_stats(str(stat_path), embodiment_type)
+        except Exception as e:
+            logger.warning(f"Could not load stat.json normalization for {embodiment_type}: {e}")
+            return None, None
+
+    def _load_lerobot_vector_stats(self, repo_root: Path, keys: Tuple[str, ...]) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+        if self.normalization not in {"auto", "lerobot", "episode_stats"}:
+            return None, None
+
+        path = repo_root / "meta" / "episodes_stats.jsonl"
+        if not path.exists():
+            logger.warning(f"episodes_stats.jsonl not found for normalization: {path}")
+            return None, None
+
+        return self._read_lerobot_vector_stats_file(path, keys)
+
+    def _load_lerobot_feature_names(self, repo_root: Path, keys: Tuple[str, ...]) -> List[str]:
+        names = self._read_lerobot_feature_names_file(repo_root / "meta" / "info.json", keys)
+        if names is None:
+            raise ValueError(f"Could not load feature names {keys} from {repo_root}")
+        return names
+
+    @staticmethod
+    def _build_canonical_names(task_names: List[List[str]]) -> List[str]:
+        canonical: List[str] = []
+        seen = set()
+        for names in task_names:
+            for name in names:
+                if name not in seen:
+                    canonical.append(name)
+                    seen.add(name)
+        return canonical
+
+    def _normalize_vector(self, values: torch.Tensor, task_idx: int = 0, stat_kind: str = "action") -> torch.Tensor:
+        if self.normalization in {"auto", "lerobot", "episode_stats"}:
+            if stat_kind == "state":
+                action_min, action_max = self._task_state_stats[task_idx]
+                if action_min is None or action_max is None:
+                    action_min, action_max = self._task_action_stats[task_idx]
+            else:
+                action_min, action_max = self._task_action_stats[task_idx]
+        elif self.normalization in {"stat_json", "legacy"}:
+            action_min, action_max = self.action_min, self.action_max
+        else:
+            return values.float()
+
+        if action_min is None or action_max is None:
+            return values.float()
+        if values.shape[-1] != int(action_min.shape[0]):
+            logger.warning(
+                f"Skipping {stat_kind} normalization due to dim mismatch: values={values.shape[-1]}, stats={action_min.shape[0]}"
+            )
+            return values.float()
+        return normalize_actions(values.cpu().float(), action_min, action_max)
+
+    @staticmethod
+    def _fit_last_dim(values: torch.Tensor, target_dim: Optional[int], pad_value: float = 0.0) -> torch.Tensor:
+        if target_dim is None:
+            return values
+        current = values.shape[-1]
+        if current == target_dim:
+            return values
+        if current > target_dim:
+            return values[..., :target_dim]
+        pad_shape = list(values.shape)
+        pad_shape[-1] = target_dim - current
+        pad = values.new_full(pad_shape, pad_value)
+        return torch.cat([values, pad], dim=-1)
+
+    @staticmethod
+    def _last_dim_mask(values: torch.Tensor, target_dim: Optional[int]) -> torch.Tensor:
+        if target_dim is None:
+            return torch.ones_like(values, dtype=torch.bool)
+        current = values.shape[-1]
+        valid_dim = min(current, target_dim)
+        mask_shape = list(values.shape)
+        mask_shape[-1] = target_dim
+        mask = torch.zeros(mask_shape, dtype=torch.bool, device=values.device)
+        if valid_dim > 0:
+            mask[..., :valid_dim] = True
+        return mask
+
+    @staticmethod
+    def _remap_to_canonical(
+        values: torch.Tensor,
+        source_names: List[str],
+        canonical_names: List[str],
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if values.shape[-1] != len(source_names):
+            raise ValueError(
+                f"Cannot remap values with dim={values.shape[-1]} using {len(source_names)} source names"
+            )
+        target_shape = list(values.shape)
+        target_shape[-1] = len(canonical_names)
+        mapped = values.new_zeros(target_shape)
+        mask = torch.zeros(target_shape, dtype=torch.bool, device=values.device)
+        canonical_index = {name: idx for idx, name in enumerate(canonical_names)}
+        for src_idx, name in enumerate(source_names):
+            dst_idx = canonical_index.get(name)
+            if dst_idx is None:
+                continue
+            mapped[..., dst_idx] = values[..., src_idx]
+            mask[..., dst_idx] = True
+        return mapped, mask
+
+    def _episode_instruction(self, item_data: Dict[str, Any], episode_index: int, task_idx: int = 0) -> str:
+        for key in ["language_instruction", "task"]:
+            value = item_data.get(key, None)
+            if isinstance(value, str) and value.strip():
+                return value
+
+        if self.task_mode == "single":
+            ep_meta = self.lerobot_dataset.meta.episodes.get(episode_index, None)
+        else:
+            ep_meta = self.lerobot_dataset._datasets[task_idx].meta.episodes.get(episode_index, None)
+
+        if isinstance(ep_meta, dict):
+            tasks = ep_meta.get("tasks", None)
+            if isinstance(tasks, list) and len(tasks) > 0:
+                return str(tasks[0])
+            task = ep_meta.get("task", None)
+            if task is not None:
+                return str(task)
+        return ""
 
     def _episodes_jsonl_path(self) -> Path:
         if self.lerobot_dataset is None:
@@ -345,6 +1158,49 @@ class LeRobotMotusDataset(data.Dataset):
 
     def _t5_lock_file_path(self, episode_index: int) -> Path:
         return Path(self.lerobot_dataset.root) / self.t5_folder_name / f"episode_{episode_index:06d}.pt.lock"
+
+    @staticmethod
+    def _coerce_t5_embedding(emb: Any, source: str) -> torch.Tensor:
+        if not isinstance(emb, torch.Tensor):
+            emb = torch.tensor(emb)
+        if emb.ndim == 2:
+            emb = emb.unsqueeze(0)
+        if emb.ndim != 3:
+            raise ValueError(f"Expected T5 embedding from {source} to have 2 or 3 dims, got shape={tuple(emb.shape)}")
+        return emb
+
+    @staticmethod
+    def _load_torch_file(path: Path) -> Any:
+        # Reading through BytesIO is more reliable on OSS/FUSE mounts than
+        # letting PyTorch's zip reader seek on the mounted file directly.
+        with open(path, "rb") as f:
+            return torch.load(io.BytesIO(f.read()), map_location="cpu")
+
+    @staticmethod
+    def _save_torch_file_atomic(obj: Any, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        buffer = io.BytesIO()
+        torch.save(obj, buffer)
+        tmp = path.with_name(path.name + ".tmp")
+        with open(tmp, "wb") as f:
+            f.write(buffer.getvalue())
+        tmp.replace(path)
+
+    def _load_t5_embedding_file(self, path: Path, rel_path: str, episode_index: int, task_idx: int) -> torch.Tensor:
+        try:
+            return self._coerce_t5_embedding(self._load_torch_file(path), str(path))
+        except Exception as exc:
+            if self.task_mode == "multi" and hasattr(self, "repo_ids"):
+                task_name = self.repo_ids[task_idx]
+            else:
+                task_name = self.repo_id
+            raise RuntimeError(
+                "Failed to load T5 embedding "
+                f"(task={task_name}, task_idx={task_idx}, episode_index={episode_index}, "
+                f"rel_path={rel_path!r}, abs_path={path}). The cache file is missing or corrupt; "
+                "regenerate it with data/lerobot/add_t5_cache_to_lerobot_tree.py --overwrite "
+                "for this repo before restarting training."
+            ) from exc
 
     def _atomic_update_episodes_jsonl(self, episode_index: int, updates: Dict[str, Any]) -> None:
         """
@@ -440,10 +1296,7 @@ class LeRobotMotusDataset(data.Dataset):
 
         # Fast path: cache exists
         if out_pt.exists():
-            emb = torch.load(out_pt, map_location="cpu")
-            if not isinstance(emb, torch.Tensor):
-                emb = torch.tensor(emb)
-            return emb
+            return self._load_t5_embedding_file(out_pt, str(out_pt), episode_index, 0)
 
         # Simple file lock (avoid duplicate work across workers)
         lock_path = self._t5_lock_file_path(episode_index)
@@ -456,10 +1309,7 @@ class LeRobotMotusDataset(data.Dataset):
             except FileExistsError:
                 # Someone else is generating it; wait. If file appears, use it.
                 if out_pt.exists():
-                    emb = torch.load(out_pt, map_location="cpu")
-                    if not isinstance(emb, torch.Tensor):
-                        emb = torch.tensor(emb)
-                    return emb
+                    return self._load_t5_embedding_file(out_pt, str(out_pt), episode_index, 0)
                 if time.time() - start > 600:
                     raise TimeoutError(f"Timeout waiting for T5 embedding lock: {lock_path}")
                 time.sleep(0.2)
@@ -467,10 +1317,7 @@ class LeRobotMotusDataset(data.Dataset):
         try:
             # Double-check after acquiring lock
             if out_pt.exists():
-                emb = torch.load(out_pt, map_location="cpu")
-                if not isinstance(emb, torch.Tensor):
-                    emb = torch.tensor(emb)
-                return emb
+                return self._load_t5_embedding_file(out_pt, str(out_pt), episode_index, 0)
 
             encoder = self._ensure_t5_encoder()
             with torch.no_grad():
@@ -490,7 +1337,7 @@ class LeRobotMotusDataset(data.Dataset):
                 emb = emb.squeeze(0)
 
             # Save CPU tensor
-            torch.save(emb.detach().cpu(), out_pt)
+            self._save_torch_file_atomic(emb.detach().cpu(), out_pt)
 
             # Write back meta/episodes.jsonl (relative path)
             rel = f"{self.t5_folder_name}/episode_{episode_index:06d}.pt"
@@ -534,6 +1381,7 @@ class LeRobotMotusDataset(data.Dataset):
             from_idx_t = self.lerobot_dataset._datasets[task_idx].episode_data_index["from"][episode_idx]
             to_idx_t = self.lerobot_dataset._datasets[task_idx].episode_data_index["to"][episode_idx]
         else:
+            task_idx = 0
             from_idx_t = self.lerobot_dataset.episode_data_index["from"][episode_idx]
             to_idx_t = self.lerobot_dataset.episode_data_index["to"][episode_idx]
         
@@ -549,6 +1397,7 @@ class LeRobotMotusDataset(data.Dataset):
         global_cond_idx = int(from_idx + condition_frame_idx) 
         global_video_indices = [int(from_idx + i) for i in video_indices]
         global_action_indices = [int(from_idx + i) for i in action_indices]
+        concat_key, camera_keys = self._task_camera_info[task_idx]
 
         def _to_chw_float(item_data: dict, key: str) -> torch.Tensor:
             """Load a frame from item_data and normalize it to float tensor [C,H,W]."""
@@ -562,42 +1411,47 @@ class LeRobotMotusDataset(data.Dataset):
             """
             Build the model input image:
             - If cam_concatenated exists, use it.
-            - Else stitch cam_high + left/right wrist into a concatenated view (inverse of split logic).
+            - Else stitch all configured cameras into a deterministic composite view.
             """
-            if self.has_concat:
-                img = _to_chw_float(item_data, "observation.images.cam_concatenated")
+            if concat_key is not None:
+                img = _to_chw_float(item_data, concat_key)
                 return self._resize_frame_chw(img, self.video_size)
 
-            if self.has_three_cam:
-                cam_high = _to_chw_float(item_data, "observation.images.cam_high")
-                cam_left = _to_chw_float(item_data, "observation.images.cam_left_wrist")
-                cam_right = _to_chw_float(item_data, "observation.images.cam_right_wrist")
-
-                # Inverse of:
-                #   split_h = (H//3)*2 ; split_w = W//2
-                #   high = frame[:split_h, :] ; left = frame[split_h:, :split_w] ; right = frame[split_h:, split_w:]
-                # Here we reconstruct a frame with:
-                #   top: cam_high, bottom-left: cam_left, bottom-right: cam_right.
-                # We assume all cameras have the same resolution.
-                c = cam_high.shape[0]
-                top_h = int(cam_high.shape[1])
-                target_w = int(cam_high.shape[2])
-
-                # Define bottom region height from wrist cams (use max for robustness)
-                bottom_h = int(max(cam_left.shape[1], cam_right.shape[1]))
-                split_w = target_w // 2
-                right_w = target_w - split_w
-
-                cam_high_r = self._resize_frame_chw(cam_high, (top_h, target_w))
-                cam_left_r = self._resize_frame_chw(cam_left, (bottom_h, split_w))
-                cam_right_r = self._resize_frame_chw(cam_right, (bottom_h, right_w))
-
-                out = torch.zeros((c, top_h + bottom_h, target_w), dtype=cam_high_r.dtype)
-                out[:, :top_h, :target_w] = cam_high_r
-                out[:, top_h:, :split_w] = cam_left_r
-                out[:, top_h:, split_w:] = cam_right_r
+            if len(camera_keys) >= 2:
+                cams = [_to_chw_float(item_data, k) for k in camera_keys if k in item_data]
+                if len(cams) >= 3:
+                    top = cams[0]
+                    c = top.shape[0]
+                    top_h = int(top.shape[1])
+                    target_w = int(top.shape[2])
+                    bottom_h = max(int(cam.shape[1]) for cam in cams[1:])
+                    widths = [target_w // (len(cams) - 1)] * (len(cams) - 1)
+                    widths[-1] = target_w - sum(widths[:-1])
+                    top_r = self._resize_frame_chw(top, (top_h, target_w))
+                    bottom = [
+                        self._resize_frame_chw(cam, (bottom_h, width))
+                        for cam, width in zip(cams[1:], widths)
+                    ]
+                    out = torch.zeros((c, top_h + bottom_h, target_w), dtype=top_r.dtype)
+                    out[:, :top_h, :] = top_r
+                    offset = 0
+                    for cam, width in zip(bottom, widths):
+                        out[:, top_h:, offset:offset + width] = cam
+                        offset += width
+                else:
+                    c0, c1 = cams[:2]
+                    h = max(int(c0.shape[1]), int(c1.shape[1]))
+                    w0 = int(c0.shape[2])
+                    w1 = int(c1.shape[2])
+                    c0_r = self._resize_frame_chw(c0, (h, w0))
+                    c1_r = self._resize_frame_chw(c1, (h, w1))
+                    out = torch.cat([c0_r, c1_r], dim=2)
 
                 return self._resize_frame_chw(out, self.video_size)
+
+            if len(camera_keys) == 1 and camera_keys[0] in item_data:
+                img = _to_chw_float(item_data, camera_keys[0])
+                return self._resize_frame_chw(img, self.video_size)
 
             # Fall back to a single-view key
             for k in self.single_view_candidates:
@@ -649,30 +1503,28 @@ class LeRobotMotusDataset(data.Dataset):
             frames = decode_video_frames(video_path, timestamps, ds_media.tolerance_s, ds_media.video_backend).squeeze(0)
             return frames  # [T,C,H,W]
 
-        if self.has_concat:
-            frames = _decode_key("observation.images.cam_concatenated")
+        if concat_key is not None:
+            frames = _decode_key(concat_key)
             first_frame = self._resize_frame_chw(frames[0].float(), self.video_size)
             video_frames_sampled = torch.stack(
                 [self._resize_frame_chw(frames[i].float(), self.video_size) for i in range(1, frames.shape[0])],
                 dim=0,
             )
-        elif self.has_three_cam:
-            frames_high = _decode_key("observation.images.cam_high")
-            frames_left = _decode_key("observation.images.cam_left_wrist")
-            frames_right = _decode_key("observation.images.cam_right_wrist")
+        elif len(camera_keys) >= 2:
+            decoded = {key: _decode_key(key) for key in camera_keys}
+            num_frames = next(iter(decoded.values())).shape[0]
             stitched = []
-            for i in range(frames_high.shape[0]):
-                stitched.append(
-                    load_concatenated_view(
-                        {
-                            "observation.images.cam_high": frames_high[i],
-                            "observation.images.cam_left_wrist": frames_left[i],
-                            "observation.images.cam_right_wrist": frames_right[i],
-                        }
-                    )
-                )
+            for i in range(num_frames):
+                stitched.append(load_concatenated_view({key: frames[i] for key, frames in decoded.items()}))
             first_frame = stitched[0]
             video_frames_sampled = torch.stack(stitched[1:], dim=0)
+        elif len(camera_keys) == 1:
+            frames = _decode_key(camera_keys[0])
+            first_frame = self._resize_frame_chw(frames[0].float(), self.video_size)
+            video_frames_sampled = torch.stack(
+                [self._resize_frame_chw(frames[i].float(), self.video_size) for i in range(1, frames.shape[0])],
+                dim=0,
+            )
         else:
             # Fall back to a single-view key
             vid_key = None
@@ -692,6 +1544,8 @@ class LeRobotMotusDataset(data.Dataset):
         # Compatibility: some datasets don't have an explicit state, so use actions as state (e.g., qpos)
         if "observation.state" in item_cond:
             initial_state = torch.as_tensor(item_cond["observation.state"]).float()
+        elif "state" in item_cond:
+            initial_state = torch.as_tensor(item_cond["state"]).float()
         elif "actions" in item_cond:
             initial_state = torch.as_tensor(item_cond["actions"]).float()
         elif "action" in item_cond:
@@ -731,7 +1585,8 @@ class LeRobotMotusDataset(data.Dataset):
                 raise KeyError("episode_index not found in item; cannot load external embedding")
             ep_index = int(ep_index_raw.item()) if hasattr(ep_index_raw, "item") else int(ep_index_raw)
 
-            cached = self._episode_embedding_cache.get(ep_index, None)
+            cache_key = (task_idx if self.task_mode == "multi" else 0, ep_index)
+            cached = self._episode_embedding_cache.get(cache_key, None)
             if cached is None:
                 if self.task_mode == 'single':
                     ep_meta = self.lerobot_dataset.meta.episodes.get(ep_index, None)
@@ -748,15 +1603,10 @@ class LeRobotMotusDataset(data.Dataset):
                             "you can set enable_t5_fallback=True to encode and cache T5 embeddings on-the-fly."
                         )
 
-                    # On-the-fly encoding (use language_instruction, fallback to task)
-                    instr = item_cond.get("language_instruction", None)
-                    if instr is None or (isinstance(instr, str) and len(instr.strip()) == 0):
-                        instr = item_cond.get("task", "")
-                    if not isinstance(instr, str):
-                        instr = str(instr)
+                    instr = self._episode_instruction(item_cond, ep_index, task_idx if self.task_mode == "multi" else 0)
                     emb = self._encode_and_cache_t5_embedding(ep_index, instr)
-                    self._episode_embedding_cache[ep_index] = emb if isinstance(emb, torch.Tensor) else torch.tensor(emb)
-                    cached = self._episode_embedding_cache[ep_index]
+                    self._episode_embedding_cache[cache_key] = emb if isinstance(emb, torch.Tensor) else torch.tensor(emb)
+                    cached = self._episode_embedding_cache[cache_key]
                     all_embeddings = cached
                     # Skip the load-from-disk branch below
                     rel_path = None
@@ -767,13 +1617,8 @@ class LeRobotMotusDataset(data.Dataset):
                         abs_path = Path(self.lerobot_dataset.root) / str(rel_path)
                     else:
                         abs_path = Path(self.lerobot_dataset._datasets[task_idx].root) / str(rel_path)
-                    emb = torch.load(abs_path, map_location="cpu")
-                    if not isinstance(emb, torch.Tensor):
-                        emb = torch.tensor(emb)
-                    # normalize shape to [V,S,D]
-                    if emb.ndim == 2:
-                        emb = emb.unsqueeze(0)
-                    self._episode_embedding_cache[ep_index] = emb
+                    emb = self._load_t5_embedding_file(abs_path, str(rel_path), ep_index, task_idx)
+                    self._episode_embedding_cache[cache_key] = emb
                     cached = emb
 
             all_embeddings = cached
@@ -787,20 +1632,39 @@ class LeRobotMotusDataset(data.Dataset):
         vlm_tokens = None
         if self.vlm_processor:
             # Prefer dataset-stored text; fallback to `task`
-            text_instr = item_cond.get("language_instruction", None)
-            if text_instr is None or (isinstance(text_instr, str) and len(text_instr.strip()) == 0):
-                text_instr = item_cond.get("task", "")
+            text_instr = self._episode_instruction(
+                item_cond,
+                ep_for_video,
+                task_idx if self.task_mode == "multi" else 0,
+            )
             first_frame_pil = tensor_to_pil(first_frame)
             vlm_tokens = preprocess_vlm_messages(text_instr, first_frame_pil, self.vlm_processor)
 
-        normalized_actions = normalize_actions(action_sequence, self.action_min, self.action_max)
-        normalized_initial_state = normalize_actions(initial_state.unsqueeze(0), self.action_min, self.action_max).squeeze(0)
+        stat_task_idx = task_idx if self.task_mode == "multi" else 0
+        normalized_actions = self._normalize_vector(action_sequence, stat_task_idx, "action")
+        normalized_initial_state = self._normalize_vector(initial_state.unsqueeze(0), stat_task_idx, "state").squeeze(0)
+        if self.action_schema in {"canonical", "canonical_names"}:
+            normalized_actions, action_mask = self._remap_to_canonical(
+                normalized_actions,
+                self._task_action_names[stat_task_idx],
+                self.canonical_action_names,
+            )
+            normalized_initial_state, _ = self._remap_to_canonical(
+                normalized_initial_state,
+                self._task_state_names[stat_task_idx],
+                self.canonical_state_names,
+            )
+        else:
+            action_mask = self._last_dim_mask(normalized_actions, self.target_action_dim)
+            normalized_actions = self._fit_last_dim(normalized_actions, self.target_action_dim)
+            normalized_initial_state = self._fit_last_dim(normalized_initial_state, self.target_state_dim)
 
         return {
             'first_frame': first_frame,
             'video_frames': video_frames_sampled,
             'initial_state': normalized_initial_state,
             'action_sequence': normalized_actions,
+            'action_mask': action_mask,
             'language_embedding': language_embedding,
             'vlm_inputs': vlm_tokens,
         }
@@ -858,6 +1722,5 @@ class LeRobotMotusDataset(data.Dataset):
                 video_indices.append(action_indices[action_step])
             else:
                 video_indices.append(action_indices[-1])
-        
+
         return condition_frame_idx, video_indices, action_indices
-        
